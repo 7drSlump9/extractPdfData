@@ -36,6 +36,7 @@ class SplitTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.clock.now.return_value = datetime(2026, 11, 10, 10, 0)
         self.cfg = copy.deepcopy(split.DEFAULTS)
+        self.cfg['blankPages']['enabled'] = False  # PDF vuoti legacy con lettore simulato.
         self.cfg['out_pdf_dir_separation'] = True
         self.cfg['paths'] = {key: str(self.root / key) for key in self.cfg['paths']}
         self.cfg['minFileAgeSec'] = 0
@@ -56,6 +57,145 @@ class SplitTests(unittest.TestCase):
         source = self.runner.paths['in_pdf'] / name
         make_pdf(source, count)
         return source
+
+    def test_blank_config_validation(self):
+        path = self.root / 'blank-config.jsonc'
+        for settings in ({'enabled': 'true'}, {'dpi': 0}, {'dpi': 601},
+                         {'maxContentPercent': -1}, {'maxContentPercent': 101},
+                         {'whiteThreshold': 256}, {'colorThreshold': 0},
+                         {'whiteThreshold': 245.5}):
+            with self.subTest(settings=settings):
+                path.write_text(json.dumps({'blankPages': settings}), encoding='utf-8')
+                with self.assertRaises(split.ConfigError):
+                    split.load_config(path)
+        cfg = split.load_config(split.ROOT / 'soPDF_config.jsonc')
+        self.assertTrue(cfg['blankPages']['enabled'])
+        self.assertEqual(cfg['blankPages']['maxContentPercent'], 0.1)
+        self.assertEqual(cfg['paths']['blank_pdf'], 'pagine_bianche')
+
+    def test_blank_analysis_real_pdf_colors_noise_and_threshold(self):
+        from PIL import ImageDraw
+        cfg = copy.deepcopy(self.cfg['blankPages'])
+        cfg['dpi'] = 100
+        source = self.root / 'image.pdf'
+        for label, color, box, expected in (
+                ('white', 'white', None, True),
+                ('light gray', (250, 250, 250), None, True),
+                ('black', 'black', None, False),
+                ('gray', (200, 200, 200), None, False),
+                ('red', 'red', None, False),
+                ('pale yellow', (255, 255, 220), None, False),
+                ('noise', 'white', (10, 10, 11, 11), True),
+                ('small barcode', 'white', (500, 10, 599, 29), False)):
+            with self.subTest(label=label):
+                with Image.new('RGB', (600, 800), color) as image:
+                    if box:
+                        ImageDraw.Draw(image).rectangle(box, fill='black')
+                    image.save(source, 'PDF', resolution=100, quality=100, subsampling=0)
+                result = split.blank_page_analysis(source, cfg)
+                self.assertEqual(result['isBlank'], expected, result)
+        cfg['maxContentPercent'] = 1
+        self.assertTrue(split.blank_page_analysis(source, cfg)['isBlank'])
+        cfg['maxContentPercent'] = 0
+        self.assertFalse(split.blank_page_analysis(source, cfg)['isBlank'])
+
+    def test_blank_pages_saved_counted_without_reader(self):
+        self.cfg['blankPages']['enabled'] = True
+        source = self.input(count=2)
+        original = source.read_bytes()
+        with patch.object(split.subprocess, 'run') as reader, \
+                patch.object(split, 'rotate_page_180') as rotate, \
+                patch.object(split, 'compress_page') as compress:
+            self.assertEqual(self.runner.run(), 0)
+        reader.assert_not_called()
+        rotate.assert_not_called()
+        compress.assert_not_called()
+        self.assertEqual(len(list(self.runner.paths['blank_pdf'].glob('*/*.pdf'))), 2)
+        self.assertFalse(list(self.runner.paths['out_pdf'].rglob('*.pdf')))
+        self.assertFalse(list(self.runner.paths['err_pdf'].rglob('*.pdf')))
+        self.assertEqual(next(self.runner.paths['worked_pdf'].glob('*/*.pdf')).read_bytes(), original)
+        self.assertEqual(self.runner.totals['blank'], 2)
+        report = json.loads(self.runner.report.path.read_text(encoding='utf-8'))
+        self.assertEqual(report['totals']['blank'], 2)
+        self.assertEqual(report['pdfs'][0]['blank'], 2)
+        self.assertEqual(report['pdfs'][0]['processedPages'], 2)
+        self.assertEqual(report['totals']['ko'], 0)
+        self.assertEqual(report['totals']['ok'], 0)
+        email, _ = split.reporting.render_email([report], self.runner.report.template)
+        self.assertIn('Pagine bianche: 2', email['textContent'])
+        self.assertIn('Bianche: 2', email['textContent'])
+        self.assertIn('PAGINE BIANCHE', email['htmlContent'])
+        self.assertIn('Bianche: 2', email['htmlContent'])
+
+    def test_blank_mixed_pages_and_parallel_counts(self):
+        self.cfg['blankPages']['enabled'] = True
+        self.cfg['parallel']['maxWorkers'] = 2
+        self.input(count=4)
+
+        def analyze(source, cfg):
+            blank = int(source.stem) % 2 == 0
+            return {'isBlank': blank, 'contentPercent': 0 if blank else 1}
+
+        with patch.object(split, 'blank_page_analysis', side_effect=analyze), \
+                patch.object(split.subprocess, 'run', side_effect=self.reader) as reader:
+            self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(reader.call_count, 2)
+        report = self.runner.report.data
+        self.assertEqual(report['totals']['blank'], 2)
+        self.assertEqual(report['totals']['ok'], 2)
+        self.assertEqual(report['totals']['total_pages'], 4)
+
+    def test_blank_analysis_failure_keeps_barcode_path(self):
+        self.cfg['blankPages']['enabled'] = True
+        self.input(count=1)
+        with patch.object(split, 'blank_page_analysis', side_effect=RuntimeError('render')), \
+                patch.object(split.subprocess, 'run', side_effect=self.reader) as reader:
+            self.assertEqual(self.runner.run(), 0)
+        reader.assert_called_once()
+        self.assertEqual(self.runner.totals['blank'], 0)
+        self.assertEqual(self.runner.totals['ok'], 1)
+
+    def test_blank_disabled_does_not_analyze(self):
+        self.input(count=1)
+        with patch.object(split, 'blank_page_analysis') as analysis, \
+                patch.object(split.subprocess, 'run', side_effect=self.reader):
+            self.assertEqual(self.runner.run(), 0)
+        analysis.assert_not_called()
+
+    def test_blank_completed_output_checked_on_resume(self):
+        self.cfg['blankPages']['enabled'] = True
+        job = self.runner.create_job(self.input(count=1))
+        job.state['count'] = split.split_pages(job.folder / job.state['origin'], job.folder / 'pages')
+        job.state['phase'] = 'pages'
+        job.save()
+        self.runner.process_page(job, 1)
+        Path(job.state['pages']['1']['destination']).unlink()
+        with self.assertRaisesRegex(OSError, 'Output completato assente'):
+            self.runner.process_job(job)
+
+    def test_blank_publish_resume_without_reanalysis(self):
+        self.cfg['blankPages']['enabled'] = True
+        self.cfg['keepTemp'] = True
+        self.input(count=1)
+        publish = split.Job.publish
+
+        def interrupted(job, source, directory, stem, record, logger, **kwargs):
+            result = publish(job, source, directory, stem, record, logger, **kwargs)
+            if record.get('kind') == 'blank':
+                record['status'] = 'publishing'
+                job.save()
+                raise OSError('interrupted after publication')
+            return result
+
+        with patch.object(split.Job, 'publish', new=interrupted):
+            self.assertEqual(self.runner.run(), 1)
+        with patch.object(split, 'blank_page_analysis') as analysis, \
+                patch.object(split.subprocess, 'run') as reader:
+            self.assertEqual(self.runner.run(), 0)
+        analysis.assert_not_called()
+        reader.assert_not_called()
+        self.assertEqual(len(list(self.runner.paths['blank_pdf'].glob('*/*.pdf'))), 1)
+        self.assertEqual(self.runner.report.data['totals']['blank'], 1)
 
     def test_jsonc_strings_comments_and_trailing_commas(self):
         text = r'''{

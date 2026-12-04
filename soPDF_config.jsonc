@@ -12,9 +12,17 @@
     "out_pdf": "out_pdf",              // Pagine OK; sottocartelle solo con out_pdf_dir_separation=true
     "err_pdf": "err_pdf",              // Stessa sottocartella; <cartella>_p<N>.pdf per KO
     "worked_pdf": "worked_pdf",        // Stessa sottocartella; <cartella>.pdf originale archiviato
+    "blank_pdf": "pagine_bianche",     // Pagine bianche conservate, sottocartella per sorgente
     "tempDir": "temp_split",           // Job temporanei, stato di ripresa e lock
     "logDir": "logs",                  // Cartella log di testo, nessun DB dell'utilità
     "reportDir": "reports"             // Un JSON persistente per lancio con elaborazioni
+  },
+  "blankPages": {                       // Controllo prima del barcode; nessuna pagina eliminata
+    "enabled": true,
+    "dpi": 100,                         // Risoluzione analisi 36-600 DPI
+    "maxContentPercent": 0.5,           // Bianca se contenuto <= 0,5% (almeno 99,9% sfondo)
+    "whiteThreshold": 245,              // Luminanza 0-255: sotto soglia = contenuto, nero incluso
+    "colorThreshold": 20                // Differenza max-min RGB >= soglia = contenuto colorato
   },
   "barcode": {
     "jsonField": "barcode_top",        // Campo di primo livello da usare come nome file

@@ -37,6 +37,22 @@ class ReportingTests(unittest.TestCase):
                 'errors': [{'file': '261110_A_p3.pdf', 'page': 3, 'reason': '<non letto>',
                             'reasonShort': 'Barcode <non letto>'}] if failed else []}
 
+    def test_blank_counts_per_pdf_totals_and_legacy_reports(self):
+        report = self.run_report()
+        first = self.entry('A.pdf')
+        first.update(ok=1, blank=2)
+        second = self.entry('B.pdf')
+        second.update(ok=2, blank=1)
+        for entry in (first, second, self.entry('legacy.pdf')):
+            report.record(entry)
+        rendered, context = reporting.render_email([report.data], self.template)
+        self.assertEqual(context['blank'], 3)
+        self.assertEqual(report.data['totals']['blank'], 3)
+        self.assertEqual(context['ok'] + context['ko'] + context['blank'], context['total_pages'])
+        self.assertIn('Pagine bianche: 3', rendered['textContent'])
+        for count in (0, 1, 2):
+            self.assertIn(f'Bianche: {count}', rendered['htmlContent'])
+
     def test_report_name_uses_year_month_day(self):
         with patch.object(reporting, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2027, 2, 3, 10, 0)

@@ -191,6 +191,35 @@ Gli output già presenti non vengono spostati. In modalità separata barcode rip
 usano `_1`, `_2`, ecc.; lo stesso barcode in PDF diversi rimane senza suffisso
 perché appartiene a sottocartelle diverse.
 
+### Pagine bianche
+
+Prima della lettura barcode, `blankPages.enabled=true` abilita un controllo
+visivo dell'intera pagina. PDFium rende a `blankPages.dpi` (default 100 DPI);
+NumPy conta come contenuto i pixel con luminanza inferiore a `whiteThreshold`
+(default 245 su 255) **oppure** differenza fra canale RGB massimo e minimo
+maggiore o uguale a `colorThreshold` (default 20 su 255). Il nero è sempre
+contenuto, anche senza saturazione; il controllo cromatico rileva colori chiari.
+Non servono nuove dipendenze.
+
+Una pagina è bianca se la percentuale di contenuto è **minore o uguale** a
+`maxContentPercent` (default **0.1**, cioè almeno 99,9% sfondo). Piccoli puntini
+sono tollerati. Soglie e DPI vanno calibrati sulle scansioni reali: testo molto
+scarso, tenue o barcode piccoli possono richiedere una percentuale più bassa.
+Non viene escluso alcun margine della pagina. Il controllo è euristico, non OCR.
+
+Le pagine bianche **non sono eliminate**: il PDF della singola pagina, invariato,
+è pubblicato in `paths.blank_pdf` (default `pagine_bianche`), in sottocartelle
+per sorgente, con nome `<cartella>_p<N>.pdf`. Niente barcode, rotazione o
+compressione per queste pagine. Il sorgente completo resta in `worked_pdf`.
+Un errore di analisi non classifica mai la pagina come bianca: viene registrato
+nel log e si prosegue con il lettore barcode.
+
+Report JSON: `blank` per ogni PDF e in `totals`, separato da `ok` e `ko`.
+Le pagine bianche rientrano in `processedPages`, non negli errori; conteggi
+visibili anche nelle email testo/HTML (segnaposto `{blank}`). Lo stato job
+conserva `blankAnalysis.contentPercent` per la diagnostica. Pubblicazione e
+ripresa mantengono le stesse garanzie degli altri output.
+
 ### Lettura e nomi
 
 `extractor` imposta customer, template, argomenti extra e timeout **per pagina**.
@@ -232,7 +261,9 @@ sequenziale impostare 0 o 1. I PDF sorgenti restano elaborati uno alla volta.
 
 `barcode.rotationOnFailureReading=true` (anche se la voce manca) abilita un
 secondo e ultimo tentativo dopo qualunque errore del lettore, inclusi barcode
-assente, pagina bianca e timeout. `false` mantiene il singolo tentativo.
+assente e timeout. Le pagine già riconosciute bianche saltano il lettore;
+con `blankPages.enabled=false` seguono invece il normale percorso barcode.
+`false` mantiene il singolo tentativo.
 La copia temporanea usa `/Rotate` di 180° rispetto all'orientamento corrente,
 senza modificare o rasterizzare il contenuto: la zona del template rimane la
 stessa, ma legge la parte opposta del foglio originale.

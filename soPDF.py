@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 
+import numpy as np
 import pypdfium2 as pdfium
 import soPDF_reporting as reporting
 import soPDF_transfer as transfer
@@ -39,7 +40,10 @@ DEFAULTS = {
     'extractor': {'python': '', 'mainPy': '', 'customer': 'UNKNOWN',
                   'template': 'barcode001', 'extraArgs': ['-no-ai-bootstrap'], 'timeoutSec': 120},
     'paths': {'in_pdf': 'in_pdf', 'out_pdf': 'out_pdf', 'err_pdf': 'err_pdf',
-              'worked_pdf': 'worked_pdf', 'tempDir': 'temp_split', 'logDir': 'logs', 'reportDir': 'reports'},
+              'worked_pdf': 'worked_pdf', 'blank_pdf': 'pagine_bianche',
+              'tempDir': 'temp_split', 'logDir': 'logs', 'reportDir': 'reports'},
+    'blankPages': {'enabled': True, 'dpi': 100, 'maxContentPercent': 0.1,
+                   'whiteThreshold': 245, 'colorThreshold': 20},
     'barcode': {'jsonField': 'barcode_top', 'validationRegex': '', 'invalidValues': ['N/A', ''],
                 'rotationOnFailureReading': True},
     'onDuplicate': 'suffix_n', 'out_pdf_dir_separation': False,
@@ -169,6 +173,10 @@ def load_config(path):
     number('compression', 'dpi', 36, 1200)
     number('compression', 'jpegQuality', 1, 95, True)
     number('compression', 'minGainPercent', 0, 100)
+    number('blankPages', 'dpi', 36, 600)
+    number('blankPages', 'maxContentPercent', 0, 100)
+    number('blankPages', 'whiteThreshold', 1, 255, True)
+    number('blankPages', 'colorThreshold', 1, 255, True)
     number('log', 'maxSizeMB', 0.000001)
     number('log', 'backupCount', 0, integer=True)
     number('email', 'timeoutSec', 0.001)
@@ -439,6 +447,35 @@ def rotate_page_180(source, target):
         document.save(target)
 
 
+def blank_page_analysis(source, cfg):
+    """Conta pixel scuri o cromatici sull'intera pagina, senza alterare il PDF.
+
+    Il contrasto cromatico max(R,G,B)-min(R,G,B) preserva anche colori chiari;
+    la luminanza rileva il nero, che ha saturazione nulla come il bianco.
+    Gli errori sono lasciati al chiamante: mai classificare bianca una pagina
+    che non si è riusciti ad analizzare.
+    """
+    with PDFIUM_LOCK, pdfium.PdfDocument(source) as document:
+        page = document[0]
+        try:
+            bitmap = page.render(scale=cfg['dpi'] / 72)
+            try:
+                image = bitmap.to_pil().convert('RGB')
+                try:
+                    pixels = np.array(image, dtype=np.float32)
+                finally:
+                    image.close()
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+    luminance = pixels @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    chroma = pixels.max(axis=2) - pixels.min(axis=2)
+    content = (luminance < cfg['whiteThreshold']) | (chroma >= cfg['colorThreshold'])
+    percent = 100.0 * np.count_nonzero(content) / content.size
+    return {'isBlank': bool(percent <= cfg['maxContentPercent']), 'contentPercent': percent}
+
+
 def compress_page(source, target, cfg, logger, context):
     """Restituisce source oppure target valido. Errori raster = fallback originale."""
     if not cfg['enabled']:
@@ -638,7 +675,7 @@ class Runner:
         self.cfg = cfg
         self.logger = logger
         self.paths = {key: (ROOT / value).resolve() for key, value in cfg['paths'].items()}
-        self.totals = {'jobs': 0, 'ok': 0, 'ko': 0, 'failed': 0, 'savedBytes': 0}
+        self.totals = {'jobs': 0, 'ok': 0, 'ko': 0, 'blank': 0, 'failed': 0, 'savedBytes': 0}
         self.report = None
 
     def record_pdf(self, job, resumed=False, error=None):
@@ -667,6 +704,7 @@ class Runner:
                  'totalPages': state.get('count') if state.get('count') else None,
                  'processedPages': len(done), 'ok': sum(r.get('kind') == 'ok' for r in done),
                  'ko': sum(r.get('kind') == 'ko' for r in done),
+                  'blank': sum(r.get('kind') == 'blank' for r in done),
                  'rotated': sum(bool(r.get('rotated')) for r in done), 'errors': errors, 'status': status}
         entry['durationSec'] = reporting.duration(entry['startedAt'], entry['finishedAt'])
         self.report.record(entry)
@@ -682,7 +720,7 @@ class Runner:
 
     def reserve_name(self, stem):
         """Chiamata sequenziale sotto instance_lock; mkdir riserva il nome su disco."""
-        occupied = {p.name.casefold() for key in ('out_pdf', 'err_pdf', 'worked_pdf')
+        occupied = {p.name.casefold() for key in ('out_pdf', 'err_pdf', 'worked_pdf', 'blank_pdf')
                     for p in self.paths[key].iterdir()}
         for state_path in self.paths['tempDir'].glob('*/job.json'):
             try:
@@ -763,6 +801,28 @@ class Runner:
                                           overwrite=self.flat_out(job, record))
                 self.logger.info('MOVE | %s | ripresa -> %s', context, destination)
                 return
+        if self.cfg['blankPages']['enabled']:
+            try:
+                analysis = blank_page_analysis(source, self.cfg['blankPages'])
+            except Exception as exc:
+                self.logger.warning('BLANK | %s | analisi fallita (%s); prosegue lettura barcode',
+                                    context, type(exc).__name__)
+            else:
+                self.logger.info('BLANK | %s | contenuto=%.6f%% soglia=%.6f%% bianca=%s',
+                                 context, analysis['contentPercent'],
+                                 self.cfg['blankPages']['maxContentPercent'], analysis['isBlank'])
+                with job.lock:
+                    record['blankAnalysis'] = analysis
+                    if analysis['isBlank']:
+                        stem = job.state.get('outputName', safe_stem(Path(job.state['origin']).stem)) + f'_p{number}'
+                        record.update(kind='blank', reason='', reasonShort='', prepared=str(source),
+                                      stem=stem, rotated=False, savedBytes=0)
+                        job.save()
+                        destination = job.publish(source, self.job_directory(job, 'blank_pdf'),
+                                                  stem, record, self.logger)
+                        self.record_pdf(job, getattr(self, '_resumed', False))
+                        self.logger.info('MOVE | %s | BIANCA -> %s', context, destination)
+                        return
         rotated = False
         try:
             try:

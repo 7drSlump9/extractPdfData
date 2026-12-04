@@ -14,10 +14,10 @@ import uuid
 
 BREVO_URL = 'https://api.brevo.com/v3/smtp/email'
 RUN_FIELDS = {'run_start', 'run_end', 'run_duration', 'total_pdfs', 'total_pages',
-              'ok', 'ko', 'rotated', 'status', 'error_count', 'files', 'pdf_rows',
+              'ok', 'ko', 'blank', 'rotated', 'status', 'error_count', 'files', 'pdf_rows',
               'error_section', 'status_color', 'pdf_blocks'}
 FILE_FIELDS = {'file', 'output_name', 'started', 'finished', 'duration', 'pages',
-               'processed', 'ok', 'ko', 'rotated', 'status', 'errors', 'resumed'}
+               'processed', 'ok', 'ko', 'blank', 'rotated', 'status', 'errors', 'resumed'}
 ERROR_FIELDS = {'error_file', 'error_page', 'error_reason'}
 
 
@@ -133,7 +133,7 @@ def html_pdf_blocks(documents):
             '<tr><td colspan="3" style="padding:16px;background:#e8eef5;border-bottom:1px solid #d9dee5">'
             f'<strong style="font-size:17px;color:#1f2d3d;word-break:break-word">{escape(doc["file"])}</strong>'
             f'<br><span style="font-size:12px;color:{color};font-weight:bold">{escape(doc["status"].upper())}</span>'
-            f'<span style="font-size:12px;color:#334155"> · Fogli: {escape(total)} · OK: {escape(doc["ok"])} · KO: {escape(doc["ko"])}</span>'
+            f'<span style="font-size:12px;color:#334155"> · Fogli: {escape(total)} · OK: {escape(doc["ok"])} · KO: {escape(doc["ko"])} · Bianche: {escape(doc.get("blank", 0))}</span>'
             f'<br><span style="font-size:12px;color:#64748b">Inizio: {escape(display_date(doc["startedAt"]))} · Fine: {escape(display_date(doc["finishedAt"]))}'
             f'<br>Durata: {escape(display_duration(doc["durationSec"]))}</span></td></tr>')
         rows = []
@@ -164,7 +164,8 @@ def html_tables(documents):
         cells = [f'<strong>{escape(doc["file"])}</strong><br><span style="font-size:11px;color:#64748b">Inizio: {escape(display_date(doc["startedAt"]))}<br>Fine: {escape(display_date(doc["finishedAt"]))}</span>',
                  f'<strong style="color:{color}">{escape(doc["status"].upper())}</strong>',
                  escape(doc['totalPages'] if doc['totalPages'] is not None else 'N/D'),
-                 escape(doc['ok']), escape(doc['ko']), escape(display_duration(doc['durationSec']))]
+                  escape(doc['ok']), escape(doc['ko']), escape(doc.get('blank', 0)),
+                  escape(display_duration(doc['durationSec']))]
         pdf_rows.append('<tr>' + ''.join(f'<td style="padding:12px 10px;border-bottom:1px solid #e2e8f0;vertical-align:top;word-break:break-word">{c}</td>' for c in cells) + '</tr>')
         for error in visible_errors(doc):
             reason = readable_reason(error)
@@ -198,6 +199,7 @@ def render_email(reports, template):
                'total_pdfs': len(documents),
                'total_pages': sum(d['totalPages'] or 0 for d in documents),
                'ok': sum(d['ok'] for d in documents), 'ko': sum(d['ko'] for d in documents),
+               'blank': sum(d.get('blank', 0) for d in documents),
                'rotated': sum(d['rotated'] for d in documents),
                'error_count': sum(len(d['errors']) for d in documents)}
     context['status'] = 'ERRORI' if context['error_count'] else 'OK'
@@ -213,6 +215,7 @@ def render_email(reports, template):
                   'duration': display_duration(doc['durationSec']),
                   'pages': doc['totalPages'] if doc['totalPages'] is not None else 'non disponibile',
                   'processed': doc['processedPages'], 'ok': doc['ok'], 'ko': doc['ko'],
+                  'blank': doc.get('blank', 0),
                   'rotated': doc['rotated'], 'status': doc['status'], 'errors': errors,
                   'resumed': 'si' if doc['resumed'] else 'no'}
         rows.append(template['fileTemplate'].format(**values))
@@ -287,7 +290,7 @@ class RunReport:
 
     def checkpoint(self):
         _, context = render_email([self.data], self.template)
-        self.data['totals'] = {k: context[k] for k in ('total_pdfs', 'total_pages', 'ok', 'ko',
+        self.data['totals'] = {k: context[k] for k in ('total_pdfs', 'total_pages', 'ok', 'ko', 'blank',
                                                      'rotated', 'error_count', 'status')}
         save_json(self.path, self.data)
 
