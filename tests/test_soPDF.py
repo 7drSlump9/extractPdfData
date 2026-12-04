@@ -197,6 +197,194 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(len(list(self.runner.paths['blank_pdf'].glob('*/*.pdf'))), 1)
         self.assertEqual(self.runner.report.data['totals']['blank'], 1)
 
+    def continuation_job(self, count):
+        self.cfg['barcode']['appendWithoutBarcode'] = True
+        self.cfg['barcode']['validationRegex'] = '^[sS][0-9]{7}$'
+        self.cfg['onDuplicate'] = 'append'
+        self.cfg['keepTemp'] = True
+        return self.flat_job(count)
+
+    def continuation_reader(self, values):
+        def reader(command, **kwargs):
+            number = int(Path(command[-1]).name.split('.')[0])
+            value = values.get(number, 'N/A')
+            result = Path(command[command.index('-outputTemplatePath') + 1])
+            result.write_text(json.dumps({'barcode_top': value}), encoding='utf-8')
+            return subprocess.CompletedProcess(command, int(value == 'N/A'), '', '')
+        return reader
+
+    def assert_pdf_widths(self, name, expected):
+        with pdfium.PdfDocument(self.runner.paths['out_pdf'] / name) as document:
+            widths = []
+            rotations = []
+            for index in range(len(document)):
+                page = document[index]
+                widths.append(round(page.get_width()))
+                rotations.append(page.get_rotation())
+                page.close()
+        self.assertEqual(widths, expected)
+        self.assertEqual(rotations, [0] * len(expected))
+
+    def test_continuation_requested_sequence_blanks_and_new_barcodes(self):
+        job = self.continuation_job(10)
+        self.cfg['blankPages']['enabled'] = True
+        self.cfg['parallel']['maxWorkers'] = 8
+
+        def analyze(source, cfg):
+            blank = int(source.stem) in (2, 9, 10)
+            return {'isBlank': blank, 'contentPercent': 0 if blank else 5}
+
+        with patch.object(split, 'blank_page_analysis', side_effect=analyze), \
+                patch.object(split.subprocess, 'run', side_effect=self.continuation_reader(
+                    {1: 'S0002440', 4: 'S0002441', 5: 'S0002450', 6: 'S0002460'})), \
+                patch.object(split, 'ThreadPoolExecutor') as pool:
+            self.assertEqual(self.runner.run(), 0)
+        pool.assert_not_called()
+        self.assert_pdf_widths('S0002440.pdf', [301, 303])
+        self.assert_pdf_widths('S0002441.pdf', [304])
+        self.assert_pdf_widths('S0002450.pdf', [305])
+        self.assert_pdf_widths('S0002460.pdf', [306, 307, 308])
+        state = json.loads((job.folder / 'job.json').read_text())
+        self.assertEqual(state['pages']['8']['barcodePage'], 6)
+        self.assertTrue(state['pages']['8']['continuation'])
+        self.assertEqual(self.runner.report.data['totals']['ok'], 7)
+        self.assertEqual(self.runner.report.data['totals']['blank'], 3)
+        self.assertEqual(self.runner.report.data['totals']['ko'], 0)
+
+    def test_continuation_across_sources_requires_new_barcode(self):
+        job = self.continuation_job(4)
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({1: 'S0002441'})):
+            self.runner.process_job(job)
+        # Il nuovo sorgente non eredita il seriale, neppure se l'output esiste.
+        source = self.input('b.pdf', count=5)
+        job = self.runner.create_job(source)
+        job.state.update(phase='pages', count=split.split_pages(job.folder / source.name, job.folder / 'pages'))
+        for number in range(1, 6):
+            with pdfium.PdfDocument.new() as document:
+                page = document.new_page(400 + number, 500)
+                page.close()
+                document.save(job.folder / 'pages' / f'{number}.pdf')
+        job.save()
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader(
+                {2: 'S0002441', 5: 'S0002450'})):
+            self.runner.process_job(job)
+        self.assertEqual(job.state['pages']['1']['kind'], 'ko')
+        self.assert_pdf_widths('S0002441.pdf', [301, 302, 303, 304, 402, 403, 404])
+        self.assert_pdf_widths('S0002450.pdf', [405])
+
+    def test_continuation_regex_mismatch_and_disabled_rotation(self):
+        job = self.continuation_job(3)
+        self.cfg['barcode']['rotationOnFailureReading'] = False
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader(
+                {1: 'S0002441', 2: 'OTHER'})) as reader:
+            self.runner.process_job(job)
+        self.assertEqual(reader.call_count, 3)
+        self.assert_pdf_widths('S0002441.pdf', [301, 302, 303])
+        self.assertIn('regex', job.state['pages']['2']['continuationReason'])
+
+    def test_continuation_technical_errors_remain_ko(self):
+        job = self.continuation_job(6)
+        good_reader = self.continuation_reader({1: 'S0002441'})
+
+        def reader(command, **kwargs):
+            number = int(Path(command[-1]).name.split('.')[0])
+            result = Path(command[command.index('-outputTemplatePath') + 1])
+            if number == 2:
+                raise subprocess.TimeoutExpired(command, 1)
+            if number == 3:
+                result.write_text('{', encoding='utf-8')
+            elif number == 4:
+                return subprocess.CompletedProcess(command, 2, '', 'reader failed')
+            elif number == 5:
+                return subprocess.CompletedProcess(command, 0, '', '')
+            else:
+                return good_reader(command, **kwargs)
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        with patch.object(split.subprocess, 'run', side_effect=reader):
+            self.runner.process_job(job)
+        for number in (2, 3, 4, 5):
+            self.assertEqual(job.state['pages'][str(number)]['kind'], 'ko')
+        self.assert_pdf_widths('S0002441.pdf', [301, 306])
+
+    def test_continuation_blank_analysis_failure_does_not_append(self):
+        job = self.continuation_job(2)
+        self.cfg['blankPages']['enabled'] = True
+        with patch.object(split, 'blank_page_analysis', side_effect=RuntimeError('render failed')), \
+                patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({1: 'S0002441'})):
+            self.runner.process_job(job)
+        self.assertEqual(job.state['pages']['2']['kind'], 'ko')
+        self.assert_pdf_widths('S0002441.pdf', [301])
+
+    def test_continuation_resume_after_publication_does_not_duplicate(self):
+        job = self.continuation_job(4)
+        publish = split.Job.publish
+
+        def interrupted(job, source, directory, stem, record, logger, **kwargs):
+            target = publish(job, source, directory, stem, record, logger, **kwargs)
+            if record.get('continuation'):
+                record['status'] = 'publishing'
+                job.save()
+                raise OSError('interrupted')
+            return target
+
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({1: 'S0002441'})), \
+                patch.object(split.Job, 'publish', new=interrupted):
+            self.assertEqual(self.runner.run(), 1)
+        # La modalità appartiene al job, non al config modificato dopo l'arresto.
+        self.cfg['barcode']['appendWithoutBarcode'] = False
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({})) as reader:
+            self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(reader.call_count, 4)  # Solo pagine 3 e 4, ciascuna con retry.
+        self.assert_pdf_widths('S0002441.pdf', [301, 302, 303, 304])
+
+    def test_continuation_config_requires_append_and_boolean(self):
+        path = self.root / 'config.jsonc'
+        for cfg in ({'barcode': {'appendWithoutBarcode': True}},
+                    {'barcode': {'appendWithoutBarcode': 'true'}, 'onDuplicate': 'append'}):
+            path.write_text(json.dumps(cfg), encoding='utf-8')
+            with self.assertRaises(split.ConfigError):
+                split.load_config(path)
+        cfg = split.load_config(split.ROOT / 'soPDF_config.jsonc')
+        self.assertTrue(cfg['barcode']['appendWithoutBarcode'])
+        self.assertFalse(split.DEFAULTS['barcode']['appendWithoutBarcode'])
+
+    def test_continuation_legacy_job_does_not_inherit_new_config(self):
+        job = self.continuation_job(2)
+        del job.state['appendWithoutBarcode']
+        job.save()
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({1: 'S0002441'})):
+            self.runner.process_job(job)
+        self.assertEqual(job.state['pages']['2']['kind'], 'ko')
+        self.assert_pdf_widths('S0002441.pdf', [301])
+
+    def test_continuation_one_technical_retry_prevents_append(self):
+        job = self.continuation_job(2)
+        with patch.object(split, 'extract_barcode', side_effect=[
+                'S0002441', split.PageError('timeout'),
+                split.PageError('N/A', continuation=True)]):
+            self.runner.process_job(job)
+        self.assertEqual(job.state['pages']['2']['kind'], 'ko')
+        self.assert_pdf_widths('S0002441.pdf', [301])
+
+    def test_continuation_resume_before_replace_restores_association(self):
+        job = self.continuation_job(3)
+        replace = split.os.replace
+
+        def interrupted(source, target):
+            if Path(target).name == 'S0002441.pdf' and Path(target).exists():
+                raise OSError('interrupted before replace')
+            return replace(source, target)
+
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({1: 'S0002441'})), \
+                patch.object(split.os, 'replace', side_effect=interrupted):
+            self.assertEqual(self.runner.run(), 1)
+        self.assert_pdf_widths('S0002441.pdf', [301])
+        with patch.object(split.subprocess, 'run', side_effect=self.continuation_reader({})) as reader:
+            self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(reader.call_count, 2)
+        self.assert_pdf_widths('S0002441.pdf', [301, 302, 303])
+
     def test_jsonc_strings_comments_and_trailing_commas(self):
         text = r'''{
           "url": "https://host/a/*keep*/", // comment

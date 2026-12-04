@@ -239,6 +239,47 @@ precedenti, conteggi non disponibili sono indicati con `unknown`.
 Questi eventi identificano barcode/nomi ripetuti, non provano identità visiva
 del contenuto delle pagine. I vecchi log non vengono riscritti.
 
+### Continuazioni senza barcode
+
+`barcode.appendWithoutBarcode: true` (attivo nel config distribuito) accoda le
+pagine non bianche senza seriale valido all'ultimo barcode valido dello stesso
+PDF sorgente. Richiede `onDuplicate: "append"`; il default nel codice è `false`
+per preservare i config precedenti. I job salvano questa scelta alla creazione:
+quelli preesistenti senza la voce mantengono il comportamento precedente.
+
+Il controllo delle bianche precede sempre la lettura. Una pagina bianca viene
+conservata separatamente e non azzera il barcode corrente. Un nuovo barcode
+conforme alla regex diventa il riferimento per le pagine successive.
+Esempio: pagina 1 `S0002440`, 2 bianca, 3 scritta senza barcode, 4 `S0002441`,
+5 `S0002450`, 6 `S0002460`, 7 e 8 scritte senza barcode, successive bianche:
+gli output hanno rispettivamente 2, 1, 1 e 3 pagine, nell'ordine originale.
+
+Ogni nuovo sorgente riparte senza barcode corrente. Le pagine senza seriale
+prima del primo barcode valido restano KO. Se `b.pdf` legge `S0002441` e
+contribuisce tre pagine non bianche complessive, queste vengono accodate alle
+quattro già prodotte da `a.pdf`: `S0002441.pdf` contiene sette pagine, con
+`out_pdf_dir_separation=false`. Con cartelle separate gli output restano separati.
+
+Prima dell'accodamento viene completato l'eventuale retry a 180°. Se entrambe
+le letture non trovano un seriale valido (assente/vuoto, `invalidValues` o regex
+non rispettata), viene accodata la pagina originale, non la copia ruotata.
+Il codice di uscita 1 è riconosciuto come mancata lettura solo se il JSON
+contiene esplicitamente il campo barcode con valore null oppure una stringa
+di `invalidValues` (come `N/A`). Campo assente o tipo errato restano errori.
+Timeout, errori di avvio, JSON mancante/corrotto e altri errori del lettore
+restano KO. Con controllo bianche abilitato, un errore di analisi impedisce
+l'accodamento automatico, ma non la normale lettura di un barcode valido.
+
+La modalità è sequenziale, anche con più worker configurati. Lo stato pagina
+salva `barcodePage` (pagina sorgente del seriale), `continuation` e
+`continuationReason`; il log aggiunge `CONTINUATION`, oltre agli eventi append.
+Le continuazioni contano come pagine OK. La ripresa usa gli intenti persistenti
+esistenti e non ripete accodamenti già pubblicati.
+
+Attenzione: un barcode illeggibile può apparire assente. In tal caso la pagina
+può essere associata al documento precedente. Calibrare anche la soglia delle
+bianche sulle scansioni reali; originali completi sempre archiviati.
+
 ### Pagine bianche
 
 Prima della lettura barcode, `blankPages.enabled=true` abilita un controllo

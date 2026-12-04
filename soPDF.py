@@ -45,7 +45,7 @@ DEFAULTS = {
     'blankPages': {'enabled': True, 'dpi': 100, 'maxContentPercent': 0.1,
                    'whiteThreshold': 245, 'colorThreshold': 20},
     'barcode': {'jsonField': 'barcode_top', 'validationRegex': '', 'invalidValues': ['N/A', ''],
-                'rotationOnFailureReading': True},
+                'rotationOnFailureReading': True, 'appendWithoutBarcode': False},
     'onDuplicate': 'suffix_n', 'out_pdf_dir_separation': False,
     'minFileAgeSec': 5, 'lockStaleMin': 60, 'keepTemp': False,
     'parallel': {'maxWorkers': 1},
@@ -70,9 +70,10 @@ class LockError(RuntimeError):
 
 class PageError(RuntimeError):
     """Solo errori di estrazione: non include errori disco/pubblicazione."""
-    def __init__(self, detail, summary='Errore di lettura'):
+    def __init__(self, detail, summary='Errore di lettura', continuation=False):
         super().__init__(detail)
         self.summary = summary
+        self.continuation = continuation
 
 
 def parse_jsonc(text):
@@ -198,6 +199,8 @@ def load_config(path):
     cfg['parallel']['maxWorkers'] = max(1, workers or 1)
     if cfg['compression']['engine'] != 'raster' or cfg['onDuplicate'] not in ('suffix_n', 'append'):
         raise ConfigError('engine supportato: raster; onDuplicate: suffix_n oppure append')
+    if cfg['barcode']['appendWithoutBarcode'] and cfg['onDuplicate'] != 'append':
+        raise ConfigError('barcode.appendWithoutBarcode richiede onDuplicate: append')
     if cfg['log']['level'] not in ('DEBUG', 'INFO', 'WARN', 'WARNING', 'ERROR'):
         raise ConfigError('log.level non valido')
     name = cfg['lastPush']
@@ -554,32 +557,40 @@ def extract_barcode(source, result_path, cfg, logger, context):
     if completed.returncode:
         # main.py restituisce 1 anche quando ha regolarmente scritto un JSON con N/A.
         summary = f'Errore del lettore (codice {completed.returncode})'
+        continuation = False
         try:
             failed_data = json.loads(result_path.read_text(encoding='utf-8-sig'))
             failed_value = failed_data.get(cfg['barcode']['jsonField'])
             if failed_value is None or failed_value in cfg['barcode']['invalidValues']:
                 summary = 'Barcode non letto'
+                continuation = (completed.returncode == 1 and
+                                cfg['barcode']['jsonField'] in failed_data and
+                                (failed_value is None or isinstance(failed_value, str)))
         except (OSError, ValueError, AttributeError):
             pass
-        raise PageError(output, summary)
+        raise PageError(output, summary, continuation=continuation)
     summary = 'Risultato del lettore non disponibile o non valido'
+    continuation = False
     try:
         data = json.loads(result_path.read_text(encoding='utf-8-sig'))
         value = data.get(cfg['barcode']['jsonField']) if isinstance(data, dict) else None
         if not isinstance(value, str):
             summary = 'Barcode non letto'
+            continuation = isinstance(data, dict) and value is None
             raise ValueError('barcode assente o non stringa')
         value = value.strip()
         if not value or value in cfg['barcode']['invalidValues']:
             summary = 'Barcode non letto'
+            continuation = True
             raise ValueError(f'barcode non valido: {value!r}')
         pattern = cfg['barcode'].get('validationRegex', '')
         if pattern.strip() and re.fullmatch(pattern, value) is None:
             summary = 'Barcode non conforme alle regole configurate'
+            continuation = True
             raise ValueError(f'barcode non conforme alla regex: {value!r}')
         name = safe_stem(value)
     except (OSError, ValueError) as exc:
-        raise PageError(f'{exc}; {output}', summary) from exc
+        raise PageError(f'{exc}; {output}', summary, continuation=continuation) from exc
     logger.info('EXTRACT | %s | barcode=%s', context, value)
     return name
 
@@ -862,6 +873,7 @@ class Runner:
                           'outputName': self.reserve_name(source.stem),
                           'outDirSeparation': self.cfg['out_pdf_dir_separation'],
                           'onDuplicate': self.cfg['onDuplicate'],
+                          'appendWithoutBarcode': self.cfg['barcode']['appendWithoutBarcode'],
                           'startedAt': reporting.now(),
                           'count': 0, 'pages': {}, 'archive': {}})
         job.save()
@@ -921,6 +933,8 @@ class Runner:
                         self.logger.info('MOVE | %s | BIANCA -> %s', context, destination)
                         return
         rotated = False
+        barcode_page = number
+        continuation_reason = ''
         try:
             try:
                 stem = extract_barcode(source, source.with_suffix('.json'), self.cfg, self.logger, context)
@@ -936,17 +950,35 @@ class Runner:
                                            self.cfg, self.logger, context)
                 except PageError as second_error:
                     summary = second_error.summary + ' (anche dopo rotazione 180°)'
-                    raise PageError(f'prima lettura: {first_error}; lettura a 180°: {second_error}', summary) from second_error
+                    raise PageError(f'prima lettura: {first_error}; lettura a 180°: {second_error}', summary,
+                                    continuation=first_error.continuation and second_error.continuation) from second_error
                 source = rotated_source
                 rotated = True
                 self.logger.info('ROTATE | %s | barcode letto dopo rotazione di 180°', context)
         except PageError as exc:
-            self.logger.error('EXTRACT | %s | %s', context, exc)
-            kind, prepared = 'ko', source
-            stem = job.state.get('outputName', safe_stem(Path(job.state['origin']).stem)) + f'_p{number}'
-            directory = self.job_directory(job, 'err_pdf')
-            reason = str(exc)
-            reason_short = exc.summary
+            previous = None
+            if (job.state.get('appendWithoutBarcode', False) and exc.continuation and
+                    (not self.cfg['blankPages']['enabled'] or 'blankAnalysis' in record)):
+                previous = next((job.state['pages'][str(n)] for n in range(number - 1, 0, -1)
+                                 if job.state['pages'].get(str(n), {}).get('status') == 'done' and
+                                 job.state['pages'][str(n)].get('kind') == 'ok'), None)
+            if previous is not None:
+                stem = previous['stem']
+                barcode_page = previous['barcodePage']
+                continuation_reason = str(exc)
+                kind, reason, reason_short = 'ok', '', ''
+                prepared = compress_page(source, source.with_suffix('.compressed'),
+                                         self.cfg['compression'], self.logger, context)
+                directory = self.job_directory(job, 'out_pdf')
+                self.logger.info('CONTINUATION | %s | barcode=%s | barcodePage=%s | %s',
+                                 context, stem, barcode_page, exc)
+            else:
+                self.logger.error('EXTRACT | %s | %s', context, exc)
+                kind, prepared = 'ko', source
+                stem = job.state.get('outputName', safe_stem(Path(job.state['origin']).stem)) + f'_p{number}'
+                directory = self.job_directory(job, 'err_pdf')
+                reason = str(exc)
+                reason_short = exc.summary
         else:
             kind, reason = 'ok', ''
             reason_short = ''
@@ -956,6 +988,9 @@ class Runner:
         with job.lock:
             record.update(kind=kind, reason=reason, reasonShort=reason_short, prepared=str(prepared), stem=stem, rotated=rotated,
                           savedBytes=source.stat().st_size - prepared.stat().st_size)
+            if kind == 'ok':
+                record.update(barcodePage=barcode_page, continuation=barcode_page != number,
+                              continuationReason=continuation_reason)
             job.save()
             destination = job.publish(prepared, directory, stem, record, self.logger,
                                       **self.publish_options(job, record))
@@ -1004,7 +1039,7 @@ class Runner:
             pending = [n for n in range(1, state['count'] + 1)
                        if state['pages'].get(str(n), {}).get('status') != 'done']
             workers = self.cfg['parallel']['maxWorkers']
-            if state.get('onDuplicate') == 'append' and workers > 1:
+            if (state.get('onDuplicate') == 'append' or state.get('appendWithoutBarcode')) and workers > 1:
                 self.logger.warning('APPEND | job=%s | elaborazione sequenziale per conservare ordine pagine', folder.name)
                 workers = 1
             if state.get('outDirSeparation') is False and workers > 1:

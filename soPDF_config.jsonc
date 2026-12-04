@@ -28,7 +28,8 @@
     "jsonField": "barcode_top",        // Campo di primo livello da usare come nome file
     "validationRegex": "^[sS][0-9]{7}$", // s/S + 7 cifre; solo S: ^S[0-9]{7}$; vuoto/assente = nessun filtro regex
     "invalidValues": ["N/A", ""],      // Valori considerati mancata lettura
-    "rotationOnFailureReading": true   // Al primo fallimento ruota la pagina di 180° e rilegge una volta
+    "rotationOnFailureReading": true,  // Al primo fallimento ruota la pagina di 180° e rilegge una volta
+    "appendWithoutBarcode": true       // Pagine non bianche senza seriale valido: accoda all'ultimo del sorgente; richiede append
   },
   "lastPush": "last.push",             // Heartbeat a fine passata: AAMMDD_HHMMSS; remoto SFTP, locale se disabilitato
   "out_pdf_dir_separation": false,     // false: OK tutti in out_pdf; true: cartelle per sorgente
