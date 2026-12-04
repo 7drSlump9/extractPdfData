@@ -191,6 +191,54 @@ Gli output già presenti non vengono spostati. In modalità separata barcode rip
 usano `_1`, `_2`, ecc.; lo stesso barcode in PDF diversi rimane senza suffisso
 perché appartiene a sottocartelle diverse.
 
+### Accodamento dei doppioni
+
+Il config distribuito usa `onDuplicate: "append"`: quando una pagina OK ha lo
+stesso nome/barcode di un PDF nella destinazione, viene aggiunta **in fondo**
+al PDF esistente, senza suffissi e senza perdere le pagine precedenti.
+Esempio: `S0002150.pdf` di due pagine diventa di tre pagine al nuovo arrivo.
+Funziona anche tra esecuzioni diverse e con destinazioni già multipagina.
+Il confronto del nome ignora maiuscole/minuscole e conserva il nome esistente.
+Non viene fatta deduplicazione del contenuto: ogni nuovo arrivo viene accodato.
+
+Questa modalità prevale sulle regole legacy di sovrascrittura/suffisso descritte
+sopra, **solo per le pagine OK**. Con cartelle separate l'accodamento avviene
+nella sottocartella del sorgente; con `out_pdf_dir_separation=false` nella radice
+di `out_pdf`. Bianche, KO e originali archiviati restano invariati.
+Impostare `onDuplicate: "suffix_n"` ripristina il comportamento legacy.
+
+PDFium unisce i PDF senza rasterizzare nuovamente le pagine già presenti.
+Una copia unita persistente e un intento con hash vengono salvati prima della
+sostituzione atomica dell'output. Alla ripresa, un risultato già pubblicato non
+viene accodato una seconda volta. Se il PDF esistente è illeggibile o cambia
+durante una pubblicazione interrotta, l'output non viene sovrascritto e il job
+resta disponibile per verifica/ripresa. Più file con nomi equivalenti per case
+su filesystem case-sensitive richiedono verifica manuale.
+
+La modalità viene salvata alla creazione del job: i job preesistenti conservano
+le regole precedenti. In append i worker effettivi sono sempre **1**, anche se
+configurati maggiori, per mantenere l'ordine delle pagine. Fra sorgenti viene
+usato l'ordine di elaborazione ordinario (riprese prima, poi nuovi ingressi).
+I conteggi OK del report restano riferiti alle pagine elaborate nella passata,
+non al totale storico di pagine del PDF accodato. Nessuna nuova dipendenza.
+
+Nel log, `CREATE_PDF` indica la prima creazione, `APPEND_PAGE` un accodamento
+reale a un file esistente. Ogni evento riporta `source` (PDF originale),
+`sourcePage` (pagina originale, numerata da 1), `destination` (percorso PDF),
+`destinationPage` (posizione aggiunta, da 1), `pagesBefore` e `pagesAfter`.
+`appendAfterPage` esplicita dopo quale pagina della destinazione viene accodata
+la nuova pagina (0 per un file appena creato). Esempio: `sourcePage=227`,
+`appendAfterPage=4`, `destinationPage=5`: pagina originale 227 accodata dopo
+pagina 4 del PDF destinazione, diventando pagina 5.
+`job` e `operationId` permettono di correlare le operazioni.
+La ripresa usa invece `APPEND_RESUME`, con `operation` che distingue creazione
+e accodamento e `alreadyPublished=True` se l'output era già stato pubblicato.
+Non contare un evento di ripresa come un nuovo doppione; usare `operationId`
+per deduplicare eventuali riprese ripetute. Per intenti creati da versioni
+precedenti, conteggi non disponibili sono indicati con `unknown`.
+Questi eventi identificano barcode/nomi ripetuti, non provano identità visiva
+del contenuto delle pagine. I vecchi log non vengono riscritti.
+
 ### Pagine bianche
 
 Prima della lettura barcode, `blankPages.enabled=true` abilita un controllo

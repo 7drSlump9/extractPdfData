@@ -12,7 +12,7 @@
     "out_pdf": "out_pdf",              // Pagine OK; sottocartelle solo con out_pdf_dir_separation=true
     "err_pdf": "err_pdf",              // Stessa sottocartella; <cartella>_p<N>.pdf per KO
     "worked_pdf": "worked_pdf",        // Stessa sottocartella; <cartella>.pdf originale archiviato
-    "blank_pdf": "pagine_bianche",     // Pagine bianche conservate, sottocartella per sorgente
+    "blank_pdf": "blank_pdf",     // Pagine bianche conservate, sottocartella per sorgente
     "tempDir": "temp_split",           // Job temporanei, stato di ripresa e lock
     "logDir": "logs",                  // Cartella log di testo, nessun DB dell'utilità
     "reportDir": "reports"             // Un JSON persistente per lancio con elaborazioni
@@ -31,13 +31,13 @@
     "rotationOnFailureReading": true   // Al primo fallimento ruota la pagina di 180° e rilegge una volta
   },
   "lastPush": "last.push",             // Heartbeat a fine passata: AAMMDD_HHMMSS; remoto SFTP, locale se disabilitato
-  "out_pdf_dir_separation": false,     // false: OK tutti in out_pdf, sovrascrive; true: cartelle per sorgente + suffissi
-  "onDuplicate": "suffix_n",           // _1, _2, ...; non applicato agli OK in modalità piatta (sovrascrive)
+  "out_pdf_dir_separation": false,     // false: OK tutti in out_pdf; true: cartelle per sorgente
+  "onDuplicate": "append",             // append: accoda gli OK omonimi; suffix_n: comportamento legacy
   "minFileAgeSec": 5,                  // Intervallo di stabilità dimensione/data prima del pickup
   "lockStaleMin": 60,                  // Recupera lock vecchi solo se PID locale non più vivo
   "keepTemp": false,                   // true conserva anche i job completati per debug
   "parallel": {
-    "maxWorkers": 1                    // Mancante/null/0/1 = sequenziale; >1 = thread + subprocess
+    "maxWorkers": 8                    // Mancante/null/0/1 = sequenziale; >1 = thread + subprocess
   },
   "compression": {                     // Solo dopo lettura OK; originali e KO restano invariati
     "enabled": true,                   // false salta la compressione
@@ -73,7 +73,7 @@
     }
   },
   "email": {                           // API Brevo HTTPS; nessun allegato
-    "enabled": false,                   // false mantiene solo i report locali
+    "enabled": true,                   // false mantiene solo i report locali
     "sendOn": "always",                // always | error | never; niente invio per passata vuota
     "apiKeyEnvVar": "BREVO_API_KEY",    // Nome della variabile in ambiente o nel file .env
     "from": {"name": "soPDF", "email": "consegne@sogesispa.it"},

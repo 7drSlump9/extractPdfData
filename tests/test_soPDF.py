@@ -70,8 +70,8 @@ class SplitTests(unittest.TestCase):
                     split.load_config(path)
         cfg = split.load_config(split.ROOT / 'soPDF_config.jsonc')
         self.assertTrue(cfg['blankPages']['enabled'])
-        self.assertEqual(cfg['blankPages']['maxContentPercent'], 0.1)
-        self.assertEqual(cfg['paths']['blank_pdf'], 'pagine_bianche')
+        self.assertEqual(split.DEFAULTS['blankPages']['maxContentPercent'], 0.1)
+        self.assertEqual(split.DEFAULTS['paths']['blank_pdf'], 'pagine_bianche')
 
     def test_blank_analysis_real_pdf_colors_noise_and_threshold(self):
         from PIL import ImageDraw
@@ -805,6 +805,184 @@ class SplitTests(unittest.TestCase):
                 document.save(job.folder / 'pages' / f'{number}.pdf')
         job.save()
         return job
+
+    def append_job(self, count=2):
+        self.cfg['onDuplicate'] = 'append'
+        return self.flat_job(count)
+
+    def pdf_widths(self, path):
+        with pdfium.PdfDocument(path) as document:
+            result = []
+            for index in range(len(document)):
+                page = document[index]
+                try:
+                    result.append(round(page.get_width()))
+                finally:
+                    page.close()
+            return result
+
+    def test_append_config(self):
+        path = self.root / 'append-config.jsonc'
+        path.write_text('{"onDuplicate":"append"}', encoding='utf-8')
+        self.assertEqual(split.load_config(path)['onDuplicate'], 'append')
+        path.write_text('{"onDuplicate":"invalid"}', encoding='utf-8')
+        with self.assertRaises(split.ConfigError):
+            split.load_config(path)
+
+    def test_append_same_barcode_preserves_page_order(self):
+        job = self.append_job(count=3)
+        with patch.object(split.subprocess, 'run', side_effect=self.reader), \
+                self.assertLogs(self.logger, logging.INFO) as logs:
+            self.runner.process_job(job)
+        creates = [line for line in logs.output if 'CREATE_PDF | job=' in line]
+        appends = [line for line in logs.output if 'APPEND_PAGE | job=' in line]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(appends), 2)
+        self.assertIn('appendAfterPage=0 | destinationPage=1', creates[0])
+        for page, line in enumerate(appends, start=2):
+            self.assertIn('source="a.pdf"', line)
+            self.assertIn(f'sourcePage={page} |', line)
+            self.assertIn(f'destinationPage={page} |', line)
+            self.assertIn(f'appendAfterPage={page - 1} |', line)
+            self.assertIn(f'pagesBefore={page - 1} | pagesAfter={page}', line)
+            self.assertIn('S0000854.pdf', line)
+            self.assertIn('operationId=append-', line)
+        target = self.runner.paths['out_pdf'] / 'S0000854.pdf'
+        self.assertEqual(self.pdf_widths(target), [301, 302, 303])
+        self.assertEqual(len(list(target.parent.glob('*.pdf'))), 1)
+
+    def test_append_existing_multipage_across_runs(self):
+        self.cfg['out_pdf_dir_separation'] = False
+        self.cfg['onDuplicate'] = 'append'
+        target = self.runner.paths['out_pdf'] / 'S0000854.pdf'
+        make_pdf(target, count=2)
+        for name in ('one.pdf', 'two.pdf'):
+            self.input(name, count=1)
+            with patch.object(split.subprocess, 'run', side_effect=self.reader):
+                self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(len(self.pdf_widths(target)), 4)
+        self.assertEqual(self.runner.report.data['totals']['ok'], 1)
+
+    def test_append_case_insensitive_keeps_existing_name(self):
+        job = self.append_job()
+        with patch.object(split, 'extract_barcode', side_effect=['S0002150', 's0002150']):
+            self.runner.process_job(job)
+        target = self.runner.paths['out_pdf'] / 'S0002150.pdf'
+        self.assertEqual(self.pdf_widths(target), [301, 302])
+        self.assertEqual(len(list(target.parent.glob('*.pdf'))), 1)
+
+    def test_append_separate_output_and_parallel_forces_order(self):
+        self.cfg['onDuplicate'] = 'append'
+        self.cfg['parallel']['maxWorkers'] = 3
+        self.input(count=3)
+        with patch.object(split.subprocess, 'run', side_effect=self.reader), \
+                patch.object(split, 'ThreadPoolExecutor') as pool:
+            self.assertEqual(self.runner.run(), 0)
+        pool.assert_not_called()
+        target = next(self.runner.paths['out_pdf'].glob('*/*.pdf'))
+        self.assertEqual(len(self.pdf_widths(target)), 3)
+
+    def test_append_corrupt_destination_preserved(self):
+        job = self.append_job(count=1)
+        target = self.runner.paths['out_pdf'] / 'S0000854.pdf'
+        target.write_bytes(b'corrupt PDF')
+        with patch.object(split.subprocess, 'run', side_effect=self.reader):
+            with self.assertRaises(pdfium.PdfiumError):
+                self.runner.process_page(job, 1)
+        self.assertEqual(target.read_bytes(), b'corrupt PDF')
+        self.assertTrue((job.folder / 'pages' / '1.pdf').is_file())
+
+    def test_append_interrupted_before_or_after_replace_no_double_append(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                job = self.append_job(count=2)
+                with patch.object(split.subprocess, 'run', side_effect=self.reader):
+                    self.runner.process_page(job, 1)
+                target = Path(job.state['pages']['1']['destination'])
+                before = len(self.pdf_widths(target))
+                replace = split.os.replace
+
+                def interrupted(src, dst):
+                    if Path(dst) == target:
+                        if after:
+                            replace(src, dst)
+                        raise OSError('interrupted publication')
+                    return replace(src, dst)
+
+                with patch.object(split.subprocess, 'run', side_effect=self.reader), \
+                        patch.object(split.os, 'replace', side_effect=interrupted):
+                    with self.assertRaises(OSError):
+                        self.runner.process_page(job, 2)
+                # Simula riavvio da stato persistente, anche con config cambiato.
+                loaded = split.Job(job.folder, json.loads((job.folder / 'job.json').read_text()))
+                self.cfg['onDuplicate'] = 'suffix_n'
+                with patch.object(split, 'extract_barcode') as reader, \
+                        self.assertLogs(self.logger, logging.INFO) as logs:
+                    self.runner.process_page(loaded, 2)
+                events = [line for line in logs.output if 'APPEND_RESUME | job=' in line]
+                self.assertEqual(len(events), 1)
+                self.assertIn('operation=APPEND_PAGE', events[0])
+                self.assertIn('sourcePage=2 |', events[0])
+                self.assertIn(f'alreadyPublished={after}', events[0])
+                self.assertFalse(any('APPEND_PAGE | job=' in line for line in logs.output))
+                reader.assert_not_called()
+                self.assertEqual(len(self.pdf_widths(target)), before + 1)
+                self.assertEqual(loaded.state['pages']['2']['status'], 'done')
+
+    def test_append_legacy_intent_log_has_page_without_inventing_counts(self):
+        job = self.append_job(count=1)
+        with patch.object(split.subprocess, 'run', side_effect=self.reader):
+            self.runner.process_page(job, 1)
+        record = job.state['pages']['1']
+        for key in ('pagesBefore', 'pagesAfter', 'sourcePage'):
+            record['intent'].pop(key)
+        record['status'] = 'publishing'
+        job.save()
+        with self.assertLogs(self.logger, logging.INFO) as logs:
+            self.runner.process_page(job, 1)
+        line = next(line for line in logs.output if 'APPEND_RESUME | job=' in line)
+        self.assertIn('operation=CREATE_PDF', line)
+        self.assertIn('sourcePage=1 |', line)
+        self.assertIn('pagesBefore=unknown | pagesAfter=unknown', line)
+        self.assertIn('alreadyPublished=True', line)
+
+    def test_append_completed_pages_resume_after_multiple_appends(self):
+        job = self.append_job(count=3)
+        with patch.object(split.subprocess, 'run', side_effect=self.reader):
+            self.runner.process_page(job, 1)
+            self.runner.process_page(job, 2)
+        loaded = split.Job(job.folder, json.loads((job.folder / 'job.json').read_text()))
+        with patch.object(split.subprocess, 'run', side_effect=self.reader) as reader:
+            self.runner.process_job(loaded)
+        reader.assert_called_once()
+        self.assertEqual(self.pdf_widths(self.runner.paths['out_pdf'] / 'S0000854.pdf'), [301, 302, 303])
+
+    def test_append_legacy_job_keeps_overwrite(self):
+        job = self.flat_job()
+        job.state.pop('onDuplicate')
+        self.cfg['onDuplicate'] = 'append'
+        with patch.object(split.subprocess, 'run', side_effect=self.reader):
+            self.runner.process_job(job)
+        self.assertEqual(self.pdf_widths(self.runner.paths['out_pdf'] / 'S0000854.pdf'), [302])
+
+    def test_append_external_change_blocks_resume(self):
+        job = self.append_job(count=1)
+        target = self.runner.paths['out_pdf'] / 'S0000854.pdf'
+        replace = split.os.replace
+
+        def interrupted(src, dst):
+            if Path(dst) == target:
+                raise OSError('interrupted')
+            return replace(src, dst)
+
+        with patch.object(split.subprocess, 'run', side_effect=self.reader), \
+                patch.object(split.os, 'replace', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.runner.process_page(job, 1)
+        make_pdf(target, count=4)
+        with self.assertRaisesRegex(OSError, 'Output modificato durante append'):
+            self.runner.process_page(job, 1)
+        self.assertEqual(len(self.pdf_widths(target)), 4)
 
     def test_flat_config_default_and_type(self):
         path = self.root / 'config.jsonc'

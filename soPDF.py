@@ -196,8 +196,8 @@ def load_config(path):
     if workers is not None and (type(workers) is not int or workers < 0):
         raise ConfigError('parallel.maxWorkers: richiesto intero >=0 oppure null')
     cfg['parallel']['maxWorkers'] = max(1, workers or 1)
-    if cfg['compression']['engine'] != 'raster' or cfg['onDuplicate'] != 'suffix_n':
-        raise ConfigError('engine supportato: raster; onDuplicate supportato: suffix_n')
+    if cfg['compression']['engine'] != 'raster' or cfg['onDuplicate'] not in ('suffix_n', 'append'):
+        raise ConfigError('engine supportato: raster; onDuplicate: suffix_n oppure append')
     if cfg['log']['level'] not in ('DEBUG', 'INFO', 'WARN', 'WARNING', 'ERROR'):
         raise ConfigError('log.level non valido')
     name = cfg['lastPush']
@@ -593,8 +593,95 @@ class Job:
     def save(self):
         atomic_json(self.folder / 'job.json', self.state)
 
-    def publish(self, source, directory, stem, record, logger, overwrite=False):
+    def publish_append(self, source, directory, stem, record, logger):
+        """Transazione riprendibile: conserva il PDF unito prima di sostituire l'output."""
+        directory.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            intent = record.get('intent')
+            resumed = bool(intent)
+            if not intent:
+                matches = [p for p in directory.iterdir()
+                           if p.name.casefold() == f'{stem}.pdf'.casefold()]
+                if len(matches) > 1:
+                    raise OSError('Più destinazioni con lo stesso nome: verifica manuale richiesta')
+                target = matches[0] if matches else directory / f'{stem}.pdf'
+                if target.is_symlink() or (target.exists() and not target.is_file()):
+                    raise OSError(f'Destinazione non sicura: {target}')
+                old_hash = sha256(target) if target.exists() else None
+                artifact = self.folder / f'append-{uuid.uuid4().hex}.pdf'
+                if old_hash is None:
+                    shutil.copyfile(source, artifact)
+                    pages_before = 0
+                    with PDFIUM_LOCK, pdfium.PdfDocument(source) as incoming:
+                        pages_after = len(incoming)
+                else:
+                    with PDFIUM_LOCK, pdfium.PdfDocument(target) as previous, \
+                            pdfium.PdfDocument(source) as incoming, pdfium.PdfDocument.new() as merged:
+                        merged.import_pages(previous)
+                        merged.import_pages(incoming)
+                        merged.save(artifact)
+                        expected_pages = len(previous) + len(incoming)
+                        pages_before, pages_after = len(previous), expected_pages
+                    with PDFIUM_LOCK, pdfium.PdfDocument(artifact) as check:
+                        if len(check) != expected_pages:
+                            raise OSError('Numero pagine non valido nel PDF accodato')
+                with artifact.open('rb+') as stream:
+                    os.fsync(stream.fileno())
+                intent = {'path': str(target), 'sha256': sha256(artifact),
+                          'beforeSha256': old_hash, 'appendArtifact': str(artifact),
+                          'pagesBefore': pages_before, 'pagesAfter': pages_after,
+                          'sourcePage': next((int(n) for n, r in self.state['pages'].items()
+                                              if r is record), None)}
+                record.update(intent=intent, status='publishing')
+                self.save()
+            target = Path(intent['path'])
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise OSError(f'Destinazione non sicura: {target}')
+            current = sha256(target) if target.exists() else None
+            already_published = current == intent['sha256']
+            if current != intent['sha256']:
+                if current != intent['beforeSha256']:
+                    raise OSError(f'Output modificato durante append: {target}')
+                artifact = Path(intent['appendArtifact'])
+                if sha256(artifact) != intent['sha256']:
+                    raise OSError(f'Copia append modificata: {artifact}')
+                fd, name = tempfile.mkstemp(prefix='.split-', suffix='.tmp', dir=directory)
+                staged = Path(name)
+                try:
+                    with os.fdopen(fd, 'wb') as out, artifact.open('rb') as incoming:
+                        shutil.copyfileobj(incoming, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    latest = sha256(target) if target.exists() else None
+                    if latest != intent['beforeSha256'] or target.is_symlink():
+                        raise OSError(f'Output modificato durante append: {target}')
+                    os.replace(staged, target)
+                finally:
+                    staged.unlink(missing_ok=True)
+            record.update(status='done', destination=str(target))
+            self.save()
+            # Intenti legacy: i nuovi campi possono mancare; non inventare conteggi.
+            before, after = intent.get('pagesBefore'), intent.get('pagesAfter')
+            operation = 'APPEND_PAGE' if intent['beforeSha256'] is not None else 'CREATE_PDF'
+            event = 'APPEND_RESUME' if resumed else operation
+            logger.info('%s | job=%s | operationId=%s | operation=%s | source=%s | sourcePage=%s | '
+                        'destination=%s | appendAfterPage=%s | destinationPage=%s | pagesBefore=%s | pagesAfter=%s | '
+                        'alreadyPublished=%s',
+                        event, self.folder.name, Path(intent['appendArtifact']).stem, operation,
+                        json.dumps(self.state['origin'], ensure_ascii=False),
+                        intent.get('sourcePage') or next((int(n) for n, r in self.state['pages'].items()
+                                                       if r is record), 'unknown'),
+                        json.dumps(str(target), ensure_ascii=False),
+                        before if before is not None else 'unknown',
+                        before + 1 if before is not None else 'unknown',
+                        before if before is not None else 'unknown',
+                        after if after is not None else 'unknown', already_published)
+            return target
+
+    def publish(self, source, directory, stem, record, logger, overwrite=False, append=False):
         """Intento persistente, staging e link esclusivo oppure replace per gli OK piatti."""
+        if append or 'appendArtifact' in record.get('intent', {}):
+            return self.publish_append(source, directory, stem, record, logger)
         directory.mkdir(parents=True, exist_ok=True)
         with self.lock:
             intent = record.get('intent')
@@ -745,6 +832,15 @@ class Runner:
     def flat_out(self, job, record):
         return job.state.get('outDirSeparation') is False and record.get('kind') == 'ok'
 
+    def append_out(self, job, record):
+        return (record.get('kind') == 'ok' and
+                job.state.get('onDuplicate', 'suffix_n') == 'append')
+
+    def publish_options(self, job, record):
+        if self.append_out(job, record):
+            return {'append': True}
+        return {'overwrite': self.flat_out(job, record)}
+
     def job_directory(self, job, key):
         """I job preesistenti senza outputName mantengono tutte le destinazioni legacy."""
         if key == 'out_pdf' and job.state.get('outDirSeparation') is False:
@@ -765,6 +861,7 @@ class Runner:
                           'sourceHash': sha256(source),
                           'outputName': self.reserve_name(source.stem),
                           'outDirSeparation': self.cfg['out_pdf_dir_separation'],
+                          'onDuplicate': self.cfg['onDuplicate'],
                           'startedAt': reporting.now(),
                           'count': 0, 'pages': {}, 'archive': {}})
         job.save()
@@ -798,7 +895,7 @@ class Runner:
                 prepared = Path(record['prepared'])
                 target = Path(record['intent']['path'])
                 destination = job.publish(prepared, target.parent, record['stem'], record, self.logger,
-                                          overwrite=self.flat_out(job, record))
+                                          **self.publish_options(job, record))
                 self.logger.info('MOVE | %s | ripresa -> %s', context, destination)
                 return
         if self.cfg['blankPages']['enabled']:
@@ -861,7 +958,7 @@ class Runner:
                           savedBytes=source.stat().st_size - prepared.stat().st_size)
             job.save()
             destination = job.publish(prepared, directory, stem, record, self.logger,
-                                      overwrite=self.flat_out(job, record))
+                                      **self.publish_options(job, record))
             self.record_pdf(job, getattr(self, '_resumed', False))
         self.logger.info('MOVE | %s | %s -> %s', context, kind.upper(), destination)
 
@@ -897,15 +994,19 @@ class Runner:
             for record in state['pages'].values():
                 if record.get('status') == 'done':
                     destination = Path(record['destination'])
-                    if self.flat_out(job, record) and not destination.is_file() and destination.parent.is_dir():
+                    mutable = self.flat_out(job, record) or self.append_out(job, record)
+                    if mutable and not destination.is_file() and destination.parent.is_dir():
                         destination = next((p for p in destination.parent.iterdir()
                                             if p.name.casefold() == destination.name.casefold()), destination)
                     if (not destination.is_file() or
-                            (not self.flat_out(job, record) and sha256(destination) != record['intent']['sha256'])):
+                            (not mutable and sha256(destination) != record['intent']['sha256'])):
                         raise OSError(f'Output completato assente o modificato: {destination}')
             pending = [n for n in range(1, state['count'] + 1)
                        if state['pages'].get(str(n), {}).get('status') != 'done']
             workers = self.cfg['parallel']['maxWorkers']
+            if state.get('onDuplicate') == 'append' and workers > 1:
+                self.logger.warning('APPEND | job=%s | elaborazione sequenziale per conservare ordine pagine', folder.name)
+                workers = 1
             if state.get('outDirSeparation') is False and workers > 1:
                 self.logger.warning('OVERWRITE | job=%s | workers=%s: ordine sovrascritture non garantito; '
                                     'usare maxWorkers 0 o 1 per ordine sequenziale', folder.name, workers)
